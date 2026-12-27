@@ -70,6 +70,7 @@ final class VideoOut {
         MediaFormat f = MediaFormat.createVideoFormat(mime, w, h);
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 << 20);
         f.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        // The Realtek decoder ignores this and reads the rate from the stream, where the Mac writes it (FrameRate.swift).
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         f.setInteger(MediaFormat.KEY_OPERATING_RATE, fps * 2);
         f.setInteger("low-latency", 1);

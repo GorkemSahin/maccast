@@ -67,6 +67,7 @@ final class Encoder {
                 var p: UnsafePointer<UInt8>?, len = 0
                 if get(fmt, i, &p, &len, nil, nil) == noErr, let p {
                     var set = Data(bytes: p, count: len)
+                    // Type 33 is the SPS. Without a frame rate in it, the TV shows 60 fps like a 24 fps film. See FrameRate.swift.
                     if hevc, set[0] >> 1 & 63 == 33, let better = withFrameRate(set, fps: UInt32(fps)) { set = better }
                     out.append(contentsOf: start)
                     out.append(set)

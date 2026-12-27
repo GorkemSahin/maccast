@@ -74,10 +74,31 @@ These may help if you write something similar:
 - Spare frames are added or dropped while the picture is still, when nobody can see it.
 - The encoder must be the video chip. On an M1 at 1080p60, the whole Mac used about 4.5 W with it, and 16 to 20 W with a software encoder.
 - Low-latency rate control limits picture quality at high bitrates. Film mode does not need it, so it uses the normal hardware encoder.
-- The Mac's HEVC encoder does not write the frame rate into the stream. The TV's video chip then took it for a 24 fps film. `FrameRate.swift` adds it.
+- The TV took the 60 fps stream for a 24 fps film. See [below](#hevc-from-videotoolbox-looks-like-24-fps-on-the-tv).
 - At 30 fps the TV composed the screen only now and then, and frames stayed for 1 or 3 refreshes instead of 2. `Pulse.java` makes it compose on every refresh.
 - Android starts to play sound only when its buffer is full. `AudioOut.java` makes the buffer small until sound begins, or some sessions would stay silent.
 - The TV app turns Bluetooth off while casting if nothing is paired, and back on afterwards. Bluetooth shares the 2.4 GHz radio with Wi-Fi.
+
+## HEVC from VideoToolbox looks like 24 fps on the TV
+
+**What you see:** motion is juddery, like a game at a low frame rate. Yet every counter says 60 fps with no dropped frames, on the Mac and in Android's own display record (`dumpsys SurfaceFlinger --latency`).
+
+**Cause:** Apple's hardware HEVC encoder does not write the frame rate into the stream, even with `ExpectedFrameRate` and frame durations set. The TV's Realtek decoder then assumes 24 fps. H.264 from the same Mac was read correctly as 60.
+
+**Check it on your TV** while casting. The exact words depend on the chip maker:
+
+```bash
+adb logcat -d | grep media-info
+```
+
+| | The TV's log |
+|---|---|
+| Before | `media-info: 1728/1080, scan=0, rate=24000/1000` |
+| After | `media-info: 1728/1080, scan=0, rate=60000/1000` |
+
+**Fix:** `mac/FrameRate.swift` adds the timing fields to the sequence header (SPS) of each key frame: `vui_timing_info_present_flag = 1`, `vui_num_units_in_tick = 1`, `vui_time_scale = 60`. Setting `MediaFormat.KEY_FRAME_RATE` on the TV was not enough; the log still said 24.
+
+**What is not proven:** what the video chip does with the wrong rate cannot be measured from Android. The judder was gone, judged by eye, in the version that added this.
 
 ## Questions
 

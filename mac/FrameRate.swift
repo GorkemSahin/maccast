@@ -1,7 +1,16 @@
 import Foundation
 
-/// Writes the frame rate into an HEVC sequence header (SPS). The Mac's HEVC encoder leaves it out, and a TV may then take the
-/// stream for a 24 fps film. Returns nil if the header has something this code does not know; then send it as it was.
+/// Writes the frame rate into an HEVC sequence header (SPS).
+///
+/// Do not remove this, even if all counters look fine without it. The Mac's HEVC encoder leaves the frame rate out, whatever
+/// ExpectedFrameRate says. The TV's decoder then takes the stream for a 24 fps film, and 60 fps video looked juddery although
+/// 60 frames a second reached the screen. To check, cast and run `adb logcat -d | grep media-info`: it must say rate=60000/1000.
+/// The README tells the whole story.
+///
+/// The header is a row of bits without fixed places, so everything before the timing fields has to be read to find them. The
+/// order follows seq_parameter_set_rbsp() and vui_parameters() in the HEVC standard, ITU-T H.265, sections 7.3.2.2 and E.2.1.
+///
+/// Returns nil if the header has something this code does not know, or already has a frame rate. Then send it as it was.
 func withFrameRate(_ sps: Data, fps: UInt32) -> Data? {
     // Take out the emulation prevention bytes (00 00 03 -> 00 00).
     var raw: [UInt8] = [], zeros = 0
@@ -71,10 +80,11 @@ func withFrameRate(_ sps: Data, fps: UInt32) -> Data? {
     if u(1) == 1 { _ = ue(); _ = ue() }
     _ = u(3)
     if u(1) == 1 { for _ in 0..<4 { _ = ue() } }
-    let flag = at
+    let flag = at   // vui_timing_info_present_flag
     guard u(1) == 0, !broken else { return nil }   // already there
     func be(_ v: UInt32) -> [UInt8] { (0..<32).map { UInt8(v >> (31 - UInt32($0)) & 1) } }
-    // One tick lasts 1/fps second. Then: no tick count per picture, no buffer model.
+    // vui_num_units_in_tick = 1 and vui_time_scale = fps: one tick lasts 1/fps second.
+    // The two zeros: no tick count per picture (poc_proportional) and no buffer model (hrd_parameters).
     bits.replaceSubrange(flag...flag, with: [1] + be(1) + be(fps) + [0, 0])
     bits.append(1)
     while bits.count % 8 != 0 { bits.append(0) }
