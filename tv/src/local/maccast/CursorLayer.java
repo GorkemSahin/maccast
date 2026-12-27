@@ -10,7 +10,7 @@ import android.widget.ImageView;
 
 /** Draws the Mac pointer above the video, so it skips the video encoder and decoder. */
 final class CursorLayer extends ImageView implements Choreographer.FrameCallback {
-    private static final int N = 64;
+    private static final int N = 256;
     private static final long SMOOTH_US = 9_000, HIDE_US = 5_000_000;
     private final View video;
     private final long[] ts = new long[N];
@@ -18,6 +18,8 @@ final class CursorLayer extends ImageView implements Choreographer.FrameCallback
     private int count;
     private long delta = Long.MAX_VALUE, nextDelta = Long.MAX_VALUE, lastMove;
     private boolean ticking, away;
+    private int bufferMs;
+    private Clock clock;
     private float hotX, hotY, streamW = 1920;
 
     CursorLayer(Context c, View video) {
@@ -25,6 +27,14 @@ final class CursorLayer extends ImageView implements Choreographer.FrameCallback
         this.video = video;
         setScaleType(ScaleType.FIT_XY);
         setVisibility(GONE);
+    }
+
+    /** In film mode the pointer waits for the picture. */
+    synchronized void setDelay(int bufferMs, Clock clock) { this.bufferMs = bufferMs; this.clock = clock; }
+
+    private long hold() {
+        if (bufferMs == 0) return SMOOTH_US;
+        return clock.videoDelay > 0 ? clock.videoDelay : (bufferMs + 90) * 1000L;
     }
 
     /** Called from the network thread. Coordinates are 0..1; negative means the pointer is on another display. */
@@ -64,7 +74,7 @@ final class CursorLayer extends ImageView implements Choreographer.FrameCallback
         synchronized (this) {
             if (count == 0 || away || nanos / 1000 - lastMove > HIDE_US) { ticking = false; setVisibility(GONE); return; }
             // Show where the pointer was a moment ago and interpolate, which hides uneven network timing.
-            long t = nanos / 1000 - delta - SMOOTH_US;
+            long t = nanos / 1000 - delta - hold();
             int i = count - 1, oldest = Math.max(0, count - N + 1);
             while (i > oldest && ts[i % N] > t) i--;
             int a = i % N, b = Math.min(i + 1, count - 1) % N;

@@ -26,6 +26,9 @@ final class Menus: NSObject, NSMenuItemValidation {
         let cast = menu(L("Cast", "Yansıtma"))
         cast.addItem(withTitle: L("Start", "Başlat"), action: #selector(toggle), keyEquivalent: "r").target = self
         cast.addItem(.separator())
+        cast.addItem(withTitle: L("Film Mode", "Film Modu"), action: #selector(film), keyEquivalent: "").target = self
+        cast.addItem(withTitle: L("Motion Test on TV", "TV'de Hareket Testi"), action: #selector(test), keyEquivalent: "").target = self
+        cast.addItem(.separator())
         cast.addItem(withTitle: L("Show Log in Finder", "Kaydı Finder'da Göster"), action: #selector(showLog), keyEquivalent: "").target = self
 
         let window = menu(L("Window", "Pencere"))
@@ -35,6 +38,8 @@ final class Menus: NSObject, NSMenuItemValidation {
         NSApp.windowsMenu = window
     }
 
+    @objc private func film() { model.quality.film.toggle() }
+    @objc private func test() { model.motionTest() }
     @objc private func toggle() { model.press() }
     @objc private func showLog() { NSWorkspace.shared.activateFileViewerSelecting([SessionLog.url]) }
 
@@ -43,6 +48,8 @@ final class Menus: NSObject, NSMenuItemValidation {
             i.title = model.active ? L("Stop", "Durdur") : L("Start", "Başlat")
             return model.phase != .searching && model.phase != .permission
         }
+        if i.action == #selector(film) { i.state = model.quality.film ? .on : .off; return model.phase != .connecting }
+        if i.action == #selector(test) { return model.phase == .ready }
         if i.action == #selector(showLog) { return FileManager.default.fileExists(atPath: SessionLog.url.path) }
         return true
     }

@@ -2,28 +2,33 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
-/// Low-delay hardware encoder. Output is Annex B with parameter sets before each key frame.
+/// Hardware encoder. Output is Annex B with parameter sets before each key frame.
 final class Encoder {
-    let hevc: Bool
-    static var lowLatency = true
+    let hevc: Bool, fps: Int
+    /// Overrides the choice below, for measurements.
+    static var lowLatency: Bool?
     private var s: VTCompressionSession!
     /// timestamp, data (nil if the encoder dropped the frame), is key frame
     var onFrame: (Int64, Data?, Bool) -> Void = { _, _, _ in }
 
-    init(width: Int, height: Int, fps: Int, hevc: Bool, bitrate: Int) throws {
-        self.hevc = hevc
+    init(_ q: Quality, bitrate: Int) throws {
+        hevc = q.hevc
+        fps = q.fps
+        let (width, height) = q.size, lowLatency = Encoder.lowLatency ?? !q.film
         var spec: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
         // Keeps every frame close to the average size, so a sudden screen change does not flood the Wi-Fi.
-        if Encoder.lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
+        // Film mode has a buffer for that, and the normal mode gives a clearly better picture at the same bitrate.
+        if lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
         let st = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
             codecType: hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, encoderSpecification: spec as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         guard st == noErr else { throw NSError(domain: "Encoder", code: Int(st)) }
         set(kVTCompressionPropertyKey_RealTime, true)
         set(kVTCompressionPropertyKey_AllowFrameReordering, false)
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, fps)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, q.fps)
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 36000)
-        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
+        // Without a floor the normal mode always spends the whole bitrate, even when nobody can see the difference.
+        if !lowLatency { set(kVTCompressionPropertyKey_MinAllowedFrameQP, 14) }
         set(kVTCompressionPropertyKey_ProfileLevel, hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
         set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
         set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
@@ -38,7 +43,7 @@ final class Encoder {
     func encode(_ pb: CVPixelBuffer, ts: Int64, key: Bool) {
         let opts = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let st = VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMTime(value: ts, timescale: 1_000_000),
-            duration: .invalid, frameProperties: opts, infoFlagsOut: nil) { [weak self] st, _, sb in
+            duration: CMTime(value: 1, timescale: Int32(fps)), frameProperties: opts, infoFlagsOut: nil) { [weak self] st, _, sb in
             guard let self else { return }
             guard st == noErr, let sb, let d = self.annexB(sb) else { return self.onFrame(ts, nil, false) }
             self.onFrame(ts, d.0, d.1)
@@ -60,7 +65,12 @@ final class Encoder {
             _ = get(fmt, 0, nil, nil, &n, nil)
             for i in 0..<n {
                 var p: UnsafePointer<UInt8>?, len = 0
-                if get(fmt, i, &p, &len, nil, nil) == noErr, let p { out.append(contentsOf: start); out.append(p, count: len) }
+                if get(fmt, i, &p, &len, nil, nil) == noErr, let p {
+                    var set = Data(bytes: p, count: len)
+                    if hevc, set[0] >> 1 & 63 == 33, let better = withFrameRate(set, fps: UInt32(fps)) { set = better }
+                    out.append(contentsOf: start)
+                    out.append(set)
+                }
             }
         }
         let head = out.count, len = CMBlockBufferGetDataLength(bb)

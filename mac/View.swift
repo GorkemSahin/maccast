@@ -8,6 +8,17 @@ final class Model: ObservableObject {
     @Published var note: String?
     @Published var waitingForNetwork = false
     @Published var stats: Stats?
+    /// Film: about half a second behind, steadier and sharper. Fast: as little delay as possible.
+    /// Remembered between launches. A change while casting reconnects, which takes about a second.
+    @Published var quality = Quality.saved {
+        didSet {
+            guard quality != oldValue else { return }
+            quality.save()
+            if phase == .casting { again = true; caster?.stop() }
+        }
+    }
+    @Published private(set) var testing = false
+    private var again = false
     private var tv: NWEndpoint?
     private var caster: Caster?
     private let browser = NWBrowser(for: .bonjour(type: "_maccast._tcp", domain: nil), using: .tcp)
@@ -31,13 +42,23 @@ final class Model: ObservableObject {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
             return
         }
+        start(test: false)
+    }
+
+    /// Shows two moving blocks on the TV only. Does not use the Mac's screen.
+    func motionTest() { if !active { start(test: true) } }
+
+    private func start(test: Bool) {
         guard let tv else { return }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard test || CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             phase = .permission
             return
         }
-        let c = Caster(test: false, hevc: true), log = SessionLog()
+        var q = quality
+        if test { q.fps = 60 }   // the test compares 60 with 30
+        let c = Caster(q, test: test, compare: test), log = SessionLog()
+        log.add("\(q.size.0)x\(q.size.1) at \(q.fps) fps, \(q.hevc ? "HEVC" : "H.264"), \(q.film ? "film" : "fast"), up to \(q.maxRate / 1_000_000) Mbps")
         c.onState = { [weak self] s in
             log.add("\(s)")
             DispatchQueue.main.async { self?.apply(s) }
@@ -47,6 +68,7 @@ final class Model: ObservableObject {
             DispatchQueue.main.async { self?.stats = s }
         }
         caster = c
+        testing = test
         note = nil
         phase = .connecting
         c.start(tv, psk: psk)
@@ -62,6 +84,7 @@ final class Model: ObservableObject {
                 phase = tv == nil ? .searching : .ready
                 note = why.isEmpty ? nil : why
                 stats = nil
+                if again { again = false; if why.isEmpty { start(test: testing) } }
             }
         }
     }
@@ -117,7 +140,9 @@ struct MainView: View {
         case .connecting:
             return m.waitingForNetwork ? L("macOS is asking about your local network. Choose Allow.", "macOS yerel ağ izni soruyor. İzin Ver'i seç.")
                 : L("This takes a second.", "Bir saniye sürer.")
-        case .casting: return L("Your screen and sound are on the TV.", "Ekranın ve sesin TV'de.")
+        case .casting:
+            return m.testing ? L("Look at the TV. Does the upper block move more smoothly than the lower one?", "TV'ye bak. Üstteki kare alttakinden daha akıcı mı?")
+                : L("Your screen and sound are on the TV.", "Ekranın ve sesin TV'de.")
         }
     }
     private var button: String {
@@ -148,6 +173,18 @@ struct MainView: View {
                     cell(m.stats.map { String(format: "%.1f", $0.mbps) } ?? "–", "Mbps")
                 }.padding(.top, 18).padding(.horizontal, 24).transition(.opacity)
             }
+            VStack(spacing: 6) {
+                Picker("", selection: $m.quality.film) {
+                    Text(L("Film", "Film")).tag(true)
+                    Text(L("Fast", "Hızlı")).tag(false)
+                }.pickerStyle(.segmented).labelsHidden()
+                Text(m.quality.film ? L("Best for watching. About half a second behind.", "İzlemek için en iyisi. Yaklaşık yarım saniye geriden gelir.")
+                     : L("Best for using the Mac on the TV.", "Mac'i TV'den kullanmak için.")).font(.system(size: 11)).foregroundStyle(.secondary)
+                VStack(spacing: 8) {
+                    row(L("Resolution", "Çözünürlük"), $m.quality.height, Quality.heights.map { ($0, "\($0)p") })
+                    row(L("Frames per second", "Saniyedeki kare"), $m.quality.fps, Quality.rates.map { ($0, "\($0)") })
+                }.padding(.top, 10)
+            }.padding(.top, 18).padding(.horizontal, 24).disabled(m.phase == .connecting)
             Button { m.press() } label: {
                 Text(button).font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity).frame(height: 42)
                     .background(m.active ? AnyShapeStyle(.white.opacity(0.12)) : AnyShapeStyle(brand), in: Capsule())
@@ -158,6 +195,15 @@ struct MainView: View {
             .padding(EdgeInsets(top: 22, leading: 24, bottom: 24, trailing: 24))
         }
         .frame(width: 340).background(Color(red: 0.09, green: 0.08, blue: 0.12)).ignoresSafeArea()
+    }
+
+    private func row<T: Hashable>(_ label: String, _ value: Binding<T>, _ choices: [(T, String)]) -> some View {
+        HStack {
+            Text(label).font(.system(size: 13)).foregroundStyle(.secondary)
+            Spacer()
+            Picker(label, selection: value) { ForEach(choices, id: \.0) { Text($0.1).tag($0.0) } }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+        }
     }
 
     private func cell(_ v: String, _ l: String) -> some View {

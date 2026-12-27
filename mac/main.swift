@@ -7,8 +7,8 @@ let args = CommandLine.arguments
 func opt(_ n: String) -> String? { args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
 
 func line(_ s: Stats) -> String {
-    String(format: "fps %2d  delay p50 %5.1f p95 %5.1f ms  arrive %5.1f  decoded %5.1f  encode %4.1f  %5.1f Mbps (target %4.1f)  skipped %d  uneven %d  captured %d  restarts %d",
-           s.fps, s.p50, s.p95, s.net, s.dec, s.enc, s.mbps, s.target, s.skipped, s.uneven, s.fresh, s.restarts)
+    String(format: "fps %2d  delay p50 %5.1f p95 %5.1f ms  arrive %5.1f  decoded %5.1f  encode %4.1f  %5.1f Mbps (target %4.1f)  skipped %d  uneven %d  captured %d  restarts %d  moved %d",
+           s.fps, s.p50, s.p95, s.net, s.dec, s.enc, s.mbps, s.target, s.skipped, s.uneven, s.fresh, s.restarts, s.moved)
 }
 
 /// Log of the latest session only. Starts over at 1 MB, so it never grows beyond that.
@@ -34,7 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
 }
 
-Encoder.lowLatency = !args.contains("--no-ll")
+if args.contains("--ll") { Encoder.lowLatency = true } else if args.contains("--no-ll") { Encoder.lowLatency = false }
+let asked = Quality(height: Int(opt("--height") ?? "1080")!, fps: Int(opt("--fps") ?? "60")!, hevc: opt("--codec") != "h264", film: args.contains("--film"))
 if let c = opt("--class") {
     Link.serviceClass = ["voice": .interactiveVoice, "video": .interactiveVideo, "best": .bestEffort, "data": .responsiveData, "signal": .signaling][c]!
 }
@@ -44,23 +45,22 @@ if let path = opt("--bench") {
     FileManager.default.createFile(atPath: path, contents: nil)
     let out = FileHandle(forWritingAtPath: path)!
     let act = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "bench")
-    let s = ScreenSource(size: fittedSize()), lock = NSLock()
-    var n = 0, distinct = 0, lastHash = 0
+    let s = ScreenSource(size: asked.size, tuning: CaptureTuning(interval: Int(opt("--interval") ?? "0")!)), lock = NSLock()
+    var n = 0, distinct = 0, lastHash: UInt64 = 0
     let keep = KeepAlive()
     if args.contains("--keepalive") { _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory); NSApp.finishLaunching(); keep.start() }
-    // Hash of one row through the middle of the screen: tells whether the content itself moved.
-    func hash(_ pb: CVPixelBuffer) -> Int {
-        CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0), bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-        let row = CVPixelBufferGetBaseAddressOfPlane(pb, 0)! + h / 2 * bpr + w / 4
-        var x = Hasher(); x.combine(bytes: UnsafeRawBufferPointer(start: row, count: w / 2)); return x.finalize()
-    }
-    s.start(video: { pb, _ in let v = hash(pb); lock.lock(); n += 1; if v != lastHash { distinct += 1; lastHash = v }; lock.unlock() }, audio: { _ in }, failed: { e in out.write(Data("\(e)\n".utf8)); exit(1) })
+    s.start(video: { pb, ts in
+        let v = fingerprint(pb, every: 4)
+        lock.lock(); defer { lock.unlock() }
+        n += 1
+        if v != lastHash { distinct += 1; lastHash = v }
+    }, audio: { _, _ in }, failed: { e in out.write(Data("\(e)\n".utf8)); exit(1) })
     var k = 0, statuses: [Int: Int] = [:]
     if args.contains("--hide") { DispatchQueue.main.asyncAfter(deadline: .now() + 5) { NSApp.hide(nil) } }
     s.onStatus = { v in lock.lock(); statuses[v, default: 0] += 1; lock.unlock() }
     Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-        lock.lock(); let f = n, st = statuses, dd = distinct; n = 0; distinct = 0; statuses = [:]; lock.unlock()
+        lock.lock(); let f = n, st = statuses, dd = distinct
+        n = 0; distinct = 0; statuses = [:]; lock.unlock()
         out.write(Data("\(Int(Date().timeIntervalSince1970)) new \(f) moved \(dd) statuses \(st.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" })\n".utf8))
         k += 1
         if k >= Int(opt("--secs") ?? "20")! { _ = act; s.stop(); exit(0) }
@@ -72,9 +72,8 @@ if let secs = opt("--test") ?? opt("--screen") {
     // Headless run that writes measurements to a file.
     let out = FileHandle(forWritingAtPath: opt("--log") ?? "/dev/stdout")!
     func log(_ s: String) { out.write(Data((s + "\n").utf8)) }
-    let c = Caster(test: opt("--test") != nil, hevc: opt("--codec") != "h264", maxInFlight: Int(opt("--inflight") ?? "10")!,
-                   maxMbps: Int(opt("--mbps") ?? "20")!, testFps: Double(opt("--fps") ?? "60")!,
-                   heavy: args.contains("--heavy"), trace: opt("--trace") != nil)
+    let c = Caster(asked, test: opt("--test") != nil, maxInFlight: opt("--inflight").flatMap { Int($0) }, maxMbps: opt("--mbps").flatMap { Double($0) },
+                   testFps: opt("--test-fps").flatMap { Double($0) }, heavy: args.contains("--heavy"), compare: args.contains("--compare"), trace: opt("--trace") != nil)
     c.onState = { s in log("\(s)"); if case .ended = s {
         if let p = opt("--trace") {
             let rows = c.trace.sorted { $0.key < $1.key }.map { $0.value.map { String(format: "%.2f", $0) }.joined(separator: ",") }

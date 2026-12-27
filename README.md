@@ -1,13 +1,23 @@
-# MacCast
+<p align="center"><img src="art/icon.png" width="120" alt="MacCast icon"></p>
 
-Shows your Mac's screen and sound on an Android TV over your home network, at up to 1080p and 60 frames a second.
+# MacCast: cast your Mac screen to Android TV at 60 fps
 
-There are two apps:
+MacCast mirrors a Mac's screen and sound to an Android TV over your home network, at up to 1080p and 60 frames a second.
+It is a small open source alternative to AirPlay and Chromecast screen mirroring, made for watching video without stutter.
+No account, no cloud and no HDMI cable.
 
-- **`mac/`**: the sender, a small Mac app (Swift, macOS 14 or later, Apple silicon)
-- **`tv/`**: the receiver, an Android TV app (Java, Android 8 or later)
+- **Smooth.** Real 60 fps, with a 400 ms buffer that hides Wi-Fi stalls in Film mode.
+- **Sound in sync.** System sound plays on the TV, matched to the picture.
+- **Low delay when you need it.** Fast mode is about 100 ms behind.
+- **Light on the Mac.** The video chip does the encoding (hardware HEVC through VideoToolbox).
+- **Private.** The stream is encrypted and stays on your network.
 
-It was made for one TV, a TCL with Android 9. Other TVs may work but are not tested.
+There are two apps, and you build both yourself:
+
+- **`mac/`**: the sender, a small Mac app (Swift, ScreenCaptureKit, macOS 14 Sonoma or later, Apple silicon)
+- **`tv/`**: the receiver, an Android TV app (Java, MediaCodec, Android 8 or later)
+
+It was made for one TV, a TCL with Android 9 and a Realtek chip. Other Android TV and Google TV devices may work but are not tested.
 
 ## Build
 
@@ -40,20 +50,46 @@ They are in `.gitignore`.
 | Step | How |
 |---|---|
 | Capture | ScreenCaptureKit, 60 fps |
-| Encode | Hardware HEVC with low-latency rate control, 3 to 20 Mbps |
+| Encode | The Mac's video chip, HEVC, up to 25 Mbps |
 | Send | One TCP connection, AES-GCM with a new key for each session |
 | Decode | Hardware MediaCodec |
-| Show | One frame per screen refresh, with a few spare frames to hide Wi-Fi stalls |
+| Show | At 60: one frame per screen refresh, with a few spare frames to hide Wi-Fi stalls. At 30: each frame stays as long as it did on the Mac |
 
-Delay is about 100 ms on the TV it was made for.
+There are two modes:
 
-Things that turned out to matter:
+- **Film** keeps an extra 400 ms of video on the TV and holds the sound back to match. Best for watching. Delay is about 500 ms.
+- **Fast** keeps delay low, about 100 ms on the TV it was made for.
+
+You can also choose 720p or 1080p, and 30 or 60 frames a second. `mac/Quality.swift` holds these choices and every limit that follows from them.
+
+**Cast > Motion Test on TV** shows two moving blocks, one at 60 and one at 30 frames a second. If both look the same, the TV is not really showing 60.
+
+## Why Mac to TV casting stutters, and what fixed it
+
+These may help if you write something similar:
 
 - macOS captures app-drawn motion at 30 fps unless something drawn by the system is also moving. `KeepAlive.swift` runs a tiny animation in a screen corner to prevent this.
 - The TV's decoder holds a frame until more data arrives, so the sender repeats the last frame when the screen stops changing.
 - Opening Control Center makes the Mac look for AirPlay devices. For about 10 seconds its Wi-Fi keeps leaving the channel for almost 100 ms at a time. The TV hides most of this by keeping more spare frames, which adds delay for a while.
 - Spare frames are added or dropped while the picture is still, when nobody can see it.
+- The encoder must be the video chip. On an M1 at 1080p60, the whole Mac used about 4.5 W with it, and 16 to 20 W with a software encoder.
+- Low-latency rate control limits picture quality at high bitrates. Film mode does not need it, so it uses the normal hardware encoder.
+- The Mac's HEVC encoder does not write the frame rate into the stream. The TV's video chip then took it for a 24 fps film. `FrameRate.swift` adds it.
+- At 30 fps the TV composed the screen only now and then, and frames stayed for 1 or 3 refreshes instead of 2. `Pulse.java` makes it compose on every refresh.
+- Android starts to play sound only when its buffer is full. `AudioOut.java` makes the buffer small until sound begins, or some sessions would stay silent.
 - The TV app turns Bluetooth off while casting if nothing is paired, and back on afterwards. Bluetooth shares the 2.4 GHz radio with Wi-Fi.
+
+## Questions
+
+**The video looks choppy or juddery on the TV, but the frame rate says 60.** Use Film mode and run the motion test. MacCast already tells the TV the frame rate, which was the main cause on the TV it was made for.
+
+**Does it work with an Intel Mac, Windows or Linux?** No. The build is for Apple silicon Macs only.
+
+**Can it show Netflix and other protected video?** Do not count on it. macOS usually shows protected video as black in any screen capture.
+
+**Does it cast in 4K or HDR?** No. 1080p is the most.
+
+**Is there a ready-made download?** No. Each build contains its own private pairing key.
 
 ## Measure
 
@@ -62,6 +98,10 @@ MacCast.app/Contents/MacOS/MacCast --screen 40 --host TV_ADDRESS --trace trace.c
 python3 tools/trace.py trace.csv
 ```
 
+Add `--film`, `--height 720`, `--fps 30` or `--codec h264` to measure other settings.
+
 `--test 40 --heavy` sends a scrolling test page instead of the screen. `tools/motion.swift` draws moving stripes.
+
+`tools/PacerTest.java` checks the 30 fps timing on a computer, without a TV.
 
 The Mac app writes speed figures for the latest session to `~/Library/Logs/MacCast.log`. The file never grows beyond 1 MB and holds no picture or sound.

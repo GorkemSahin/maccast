@@ -4,17 +4,9 @@ import Foundation
 import ScreenCaptureKit
 
 protocol FrameSource: AnyObject {
-    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data) -> Void,
+    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data, Int64) -> Void,
                failed: @escaping (String) -> Void)
     func stop()
-}
-
-/// Largest even size with the display's shape that fits in 1920x1080.
-func fittedSize() -> (Int, Int) {
-    let id = CGMainDisplayID()
-    let w = Double(CGDisplayPixelsWide(id)), h = Double(CGDisplayPixelsHigh(id))
-    let k = min(1920 / w, 1080 / h)
-    return (Int(w * k / 2) * 2, Int(h * k / 2) * 2)
 }
 
 /// Capture settings that the benchmark compares.
@@ -27,11 +19,11 @@ final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegat
     var onStatus: ((Int) -> Void)?
     private var stopped = false
     private var video: (CVPixelBuffer, Int64) -> Void = { _, _ in }
-    private var audio: (Data) -> Void = { _ in }
+    private var audio: (Data, Int64) -> Void = { _, _ in }
     private var failed: (String) -> Void = { _ in }
     init(size: (Int, Int), tuning: CaptureTuning = CaptureTuning()) { self.size = size; self.tuning = tuning }
 
-    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data) -> Void, failed: @escaping (String) -> Void) {
+    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data, Int64) -> Void, failed: @escaping (String) -> Void) {
         self.video = video; self.audio = audio; self.failed = failed
         Task {
             do {
@@ -93,7 +85,7 @@ final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegat
                         o[i * 2 + 1] = Int16(max(-1, min(1, rp[i])) * 32767).littleEndian
                     }
                 }
-                audio(out)
+                audio(out, CMTimeConvertScale(sb.presentationTimeStamp, timescale: 1_000_000, method: .default).value)
             }
         }
     }
@@ -108,9 +100,11 @@ final class TestSource: FrameSource {
     private let heavy: Bool
     private var page: [UInt8] = []
     var cuts = CommandLine.arguments.contains("--cuts")
-    init(size: (Int, Int), fps: Double, heavy: Bool = false) { self.size = size; self.fps = fps; self.heavy = heavy }
+    /// Upper block moves 60 times a second, lower block 30 times at the same speed. If both look alike, the TV does not show 60.
+    private let compare: Bool
+    init(size: (Int, Int), fps: Double, heavy: Bool = false, compare: Bool = false) { self.size = size; self.fps = fps; self.heavy = heavy; self.compare = compare }
 
-    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data) -> Void, failed: @escaping (String) -> Void) {
+    func start(video: @escaping (CVPixelBuffer, Int64) -> Void, audio: @escaping (Data, Int64) -> Void, failed: @escaping (String) -> Void) {
         let (w, h) = size
         CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h, kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pool)
@@ -130,14 +124,27 @@ final class TestSource: FrameSource {
         }
         var n = 0
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue(label: "test", qos: .userInteractive))
-        t.schedule(deadline: .now(), repeating: 1.0 / fps, leeway: .nanoseconds(0))
+        // Runs at 60 and skips turns, because a real screen can only change on a refresh: 24 fps becomes 2, 3, 2, 3 refreshes.
+        t.schedule(deadline: .now(), repeating: 1.0 / 60, leeway: .nanoseconds(0))
+        var turn = 0.0
+        let share = min(1, fps / 60)
         t.setEventHandler { [weak self] in
+            turn += share
+            guard turn >= 1 - 1e-6 else { return }
+            turn -= 1
             var pb: CVPixelBuffer?
             guard let p = self?.pool, CVPixelBufferPoolCreatePixelBuffer(nil, p, &pb) == kCVReturnSuccess, let pb else { return }
             CVPixelBufferLockBaseAddress(pb, [])
             let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!, ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
             if let self, self.heavy {
                 self.page.withUnsafeBytes { p in for r in 0..<h { memcpy(y + r * ys, p.baseAddress! + ((r + n * 6 + (self.cuts ? n / 40 * 977 : 0)) % (h * 2)) * w, w) } }
+            } else if self?.compare == true {
+                memset(y, 24, ys * h)
+                let side = h / 4, span = w + side
+                for (top, k) in [(h / 6, n), (h * 7 / 12, n / 2 * 2)] {
+                    let x = (k * 10) % span - side, a = max(0, x), b = min(w, x + side)
+                    if b > a { for r in top..<(top + side) { memset(y + r * ys + a, 225, b - a) } }
+                }
             } else { for r in 0..<h {
                 memset(y + r * ys, 40 + Int32((r / 60) % 4) * 30, w)
                 memset(y + r * ys + (n * 12 + r) % (w - 120), 220, 120)

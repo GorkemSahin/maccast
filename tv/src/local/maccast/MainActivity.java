@@ -34,6 +34,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private TextView label;
     private View idle;
     private CursorLayer cursor;
+    private Pulse pulse;
     private WifiManager.WifiLock wifi;
     private final Object lock = new Object();
     private boolean surfaceReady;
@@ -52,6 +53,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         cursor = new CursorLayer(this, view);
         root.addView(cursor, new FrameLayout.LayoutParams(1, 1));
+        pulse = new Pulse(this);
+        root.addView(pulse, new FrameLayout.LayoutParams(2, 2, Gravity.BOTTOM | Gravity.END));
         float dp = getResources().getDisplayMetrics().density;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -141,7 +144,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void serve(Socket c) throws Exception {
         VideoOut video = null;
         AudioOut audio = null;
-        int streamW = 1920;
+        int streamW = 1920, bufferMs = 0;
+        Clock clock = new Clock();
         Session s = new Session(c, key);
         session = s;
         wifi.acquire();
@@ -154,25 +158,30 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     case Session.CONFIG: {
                         int hevc = m.get(), w = m.getShort(), h = m.getShort(), fps = m.get() & 0xff;
                         boolean trace = m.hasRemaining() && m.get() == 1;
+                        bufferMs = m.remaining() >= 2 ? Math.min(m.getShort(), 1000) : 0;
+                        cursor.setDelay(bufferMs, clock);
                         if (video != null) { video.close(); video = null; }
                         streamW = w;
                         layout(w, h);
+                        pulse.run(fps < 60);
                         synchronized (lock) { while (!surfaceReady) lock.wait(3000); }
-                        video = new VideoOut(s, hevc == 1 ? "video/hevc" : "video/avc", w, h, fps, trace, view.getHolder().getSurface());
+                        video = new VideoOut(s, hevc == 1 ? "video/hevc" : "video/avc", w, h, fps, trace, bufferMs, clock, view.getHolder().getSurface());
                         s.send(Session.NEED_KEY, 0, 0);
                         break;
                     }
                     case Session.VIDEO: {
-                        boolean k = m.get() == 1;
+                        int flags = m.get();
                         long ts = m.getLong();
                         s.send(Session.RECEIVED, ts, System.nanoTime() / 1000);
-                        if (video != null) video.frame(s.msg, m.position(), m.remaining(), ts, k);
+                        if (video != null) video.frame(s.msg, m.position(), m.remaining(), ts, (flags & 1) != 0, (flags & 2) != 0);
                         break;
                     }
-                    case Session.AUDIO:
-                        if (audio == null) audio = new AudioOut();
-                        audio.play(s.msg, m.position(), m.remaining());
+                    case Session.AUDIO: {
+                        if (audio == null) audio = new AudioOut(clock, bufferMs);
+                        long at = m.getLong();
+                        audio.play(s.msg, m.position(), m.remaining(), at);
                         break;
+                    }
                     case Session.CURSOR: {
                         long ts = m.getLong();
                         int x = m.getShort() & 0xffff, y = m.getShort() & 0xffff;
@@ -184,9 +193,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         cursor.image(s.msg, m.position(), m.remaining(), hx, hy, w, h, streamW);
                         break;
                     }
-                    case Session.PING:
-                        s.send(Session.PONG, m.getLong(), System.nanoTime() / 1000);
+                    case Session.PING: {
+                        long sent = m.getLong();
+                        clock.sample(sent);
+                        s.send(Session.PONG, sent, System.nanoTime() / 1000);
                         break;
+                    }
                     default:
                 }
             }
@@ -195,6 +207,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             wifi.release();
             if (bluetoothPaused) BluetoothAdapter.getDefaultAdapter().enable();
             cursor.reset();
+            pulse.run(false);
             if (video != null) video.close();
             if (audio != null) audio.close();
         }
