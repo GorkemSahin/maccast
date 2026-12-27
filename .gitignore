@@ -1,0 +1,17 @@
+# Private: made on your own machine by the build scripts. Never commit these.
+tv/assets/key.bin
+tv/signing.jks
+mac/signing/
+*.keychain-db
+*.pem
+*.p12
+*.jks
+
+# Build output. The apps contain your private key, so do not share them either.
+MacCast.app/
+*.apk
+*.idsig
+
+.DS_Store
+*.log
+*.csv

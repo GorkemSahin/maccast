@@ -1,0 +1,169 @@
+import AppKit
+import Network
+import SwiftUI
+
+final class Model: ObservableObject {
+    enum Phase { case searching, ready, permission, connecting, casting }
+    @Published var phase = Phase.searching
+    @Published var note: String?
+    @Published var waitingForNetwork = false
+    @Published var stats: Stats?
+    private var tv: NWEndpoint?
+    private var caster: Caster?
+    private let browser = NWBrowser(for: .bonjour(type: "_maccast._tcp", domain: nil), using: .tcp)
+
+    init(autostart: Bool = false) {
+        var auto = autostart
+        browser.browseResultsChangedHandler = { [weak self] r, _ in
+            guard let self else { return }
+            self.tv = r.first?.endpoint
+            if self.phase == .searching || self.phase == .ready { self.phase = self.tv == nil ? .searching : .ready }
+            if auto, self.phase == .ready { auto = false; self.press() }
+        }
+        browser.start(queue: .main)
+    }
+
+    var active: Bool { phase == .casting || phase == .connecting }
+
+    func press() {
+        if active { caster?.stop(); return }
+        if phase == .permission {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+            return
+        }
+        guard let tv else { return }
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            phase = .permission
+            return
+        }
+        let c = Caster(test: false, hevc: true), log = SessionLog()
+        c.onState = { [weak self] s in
+            log.add("\(s)")
+            DispatchQueue.main.async { self?.apply(s) }
+        }
+        c.onStats = { [weak self] s in
+            log.add(line(s))
+            DispatchQueue.main.async { self?.stats = s }
+        }
+        caster = c
+        note = nil
+        phase = .connecting
+        c.start(tv, psk: psk)
+    }
+
+    private func apply(_ s: CastState) {
+        withAnimation(.snappy) {
+            switch s {
+            case .connecting: phase = .connecting; waitingForNetwork = false
+            case .needsNetwork: phase = .connecting; waitingForNetwork = true
+            case .casting: phase = .casting
+            case .ended(let why):
+                phase = tv == nil ? .searching : .ready
+                note = why.isEmpty ? nil : why
+                stats = nil
+            }
+        }
+    }
+}
+
+let brand = LinearGradient(colors: [Color(red: 1.0, green: 0.48, blue: 0.35), Color(red: 0.93, green: 0.24, blue: 0.55),
+                                    Color(red: 0.45, green: 0.25, blue: 0.95)], startPoint: .topLeading, endPoint: .bottomTrailing)
+
+/// The MacCast mark: a TV with broadcast waves. The waves move while casting.
+struct Mark: View {
+    var live: Bool
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: !live)) { t in
+            Canvas { g, s in
+                let w = s.width, h = s.height * 0.84, lw = w * 0.065
+                let frame = CGRect(x: lw / 2, y: lw / 2, width: w - lw, height: h - lw)
+                g.stroke(Path(roundedRect: frame, cornerRadius: w * 0.13), with: .color(.white), lineWidth: lw)
+                var foot = Path()
+                foot.move(to: CGPoint(x: w * 0.32, y: s.height - lw / 2)); foot.addLine(to: CGPoint(x: w * 0.68, y: s.height - lw / 2))
+                g.stroke(foot, with: .color(.white), style: StrokeStyle(lineWidth: lw, lineCap: .round))
+                let c = CGPoint(x: w * 0.24, y: h * 0.76)
+                g.fill(Path(ellipseIn: CGRect(x: c.x - w * 0.045, y: c.y - w * 0.045, width: w * 0.09, height: w * 0.09)), with: .color(.white))
+                let phase = t.date.timeIntervalSinceReferenceDate * 1.6
+                for i in 0..<3 {
+                    var p = Path()
+                    p.addArc(center: c, radius: w * (0.15 + 0.125 * Double(i)), startAngle: .degrees(-88), endAngle: .degrees(-2), clockwise: false)
+                    let o = live ? 0.35 + 0.65 * max(0, cos((phase - Double(i) / 3) * 2 * .pi)) : 1
+                    g.stroke(p, with: .color(.white.opacity(o)), style: StrokeStyle(lineWidth: lw, lineCap: .round))
+                }
+            }
+        }
+    }
+}
+
+struct MainView: View {
+    @ObservedObject var m: Model
+
+    private var title: String {
+        switch m.phase {
+        case .searching: L("Looking for your TV", "TV aranıyor")
+        case .ready: L("Your TV is ready", "TV hazır")
+        case .permission: L("Permission needed", "İzin gerekiyor")
+        case .connecting: L("Connecting", "Bağlanıyor")
+        case .casting: L("Casting", "Yansıtılıyor")
+        }
+    }
+    private var subtitle: String {
+        if let n = m.note, m.phase == .ready || m.phase == .searching { return n }
+        switch m.phase {
+        case .searching: return L("Open MacCast on the TV.", "TV'de MacCast'i aç.")
+        case .ready: return L("Your screen and sound will appear on the TV.", "Ekranın ve sesin TV'ye gelecek.")
+        case .permission: return L("Turn on MacCast under Screen Recording, then reopen the app.", "Ekran Kaydı bölümünde MacCast'i aç, sonra uygulamayı yeniden başlat.")
+        case .connecting:
+            return m.waitingForNetwork ? L("macOS is asking about your local network. Choose Allow.", "macOS yerel ağ izni soruyor. İzin Ver'i seç.")
+                : L("This takes a second.", "Bir saniye sürer.")
+        case .casting: return L("Your screen and sound are on the TV.", "Ekranın ve sesin TV'de.")
+        }
+    }
+    private var button: String {
+        switch m.phase {
+        case .permission: L("Open System Settings", "Sistem Ayarları'nı Aç")
+        case .connecting, .casting: L("Stop", "Durdur")
+        default: L("Start", "Başlat")
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                brand
+                RadialGradient(colors: [.white.opacity(0.28), .clear], center: .topLeading, startRadius: 0, endRadius: 320)
+                Mark(live: m.phase == .casting).frame(width: 112, height: 94).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
+                    .padding(.top, 14)
+            }.frame(height: 196)
+            VStack(spacing: 6) {
+                Text(title).font(.system(size: 22, weight: .semibold, design: .rounded))
+                Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.padding(.top, 22).padding(.horizontal, 28)
+            if m.phase == .casting {
+                HStack(spacing: 8) {
+                    cell(m.stats.map { $0.fps == 0 ? "–" : "\($0.fps)" } ?? "–", "fps")
+                    cell(m.stats.map { $0.fps == 0 ? "–" : String(format: "%.0f", $0.p50) } ?? "–", L("ms delay", "ms gecikme"))
+                    cell(m.stats.map { String(format: "%.1f", $0.mbps) } ?? "–", "Mbps")
+                }.padding(.top, 18).padding(.horizontal, 24).transition(.opacity)
+            }
+            Button { m.press() } label: {
+                Text(button).font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity).frame(height: 42)
+                    .background(m.active ? AnyShapeStyle(.white.opacity(0.12)) : AnyShapeStyle(brand), in: Capsule())
+                    .foregroundStyle(.white).contentShape(Capsule())
+            }
+            .buttonStyle(.plain).keyboardShortcut(.defaultAction)
+            .disabled(m.phase == .searching).opacity(m.phase == .searching ? 0.4 : 1)
+            .padding(EdgeInsets(top: 22, leading: 24, bottom: 24, trailing: 24))
+        }
+        .frame(width: 340).background(Color(red: 0.09, green: 0.08, blue: 0.12)).ignoresSafeArea()
+    }
+
+    private func cell(_ v: String, _ l: String) -> some View {
+        VStack(spacing: 2) {
+            Text(v).font(.system(size: 19, weight: .semibold, design: .rounded)).monospacedDigit().contentTransition(.numericText())
+            Text(l).font(.system(size: 11)).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity).padding(.vertical, 10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
