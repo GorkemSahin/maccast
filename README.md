@@ -105,3 +105,7 @@ Add `--film`, `--height 720`, `--fps 30` or `--codec h264` to measure other sett
 `tools/PacerTest.java` checks the 30 fps timing on a computer, without a TV.
 
 The Mac app writes speed figures for the latest session to `~/Library/Logs/MacCast.log`. The file never grows beyond 1 MB and holds no picture or sound.
+
+## License
+
+[MIT](LICENSE)
