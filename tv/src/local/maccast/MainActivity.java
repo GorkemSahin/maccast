@@ -7,7 +7,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.wifi.WifiManager;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
@@ -24,6 +26,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /** Listens only while this screen is open. Nothing runs in the background. */
@@ -31,7 +34,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final int PORT = 47800;
     private FrameLayout root;
     private SurfaceView view;
-    private TextView label;
+    private TextView label, name;
     private View idle;
     private CursorLayer cursor;
     private Pulse pulse;
@@ -69,6 +72,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         label.setGravity(Gravity.CENTER);
         label.setPadding(0, (int) (22 * dp), 0, 0);
         box.addView(label);
+        name = new TextView(this);
+        name.setTextColor(0x99FFFFFF);
+        name.setTextSize(16);
+        name.setGravity(Gravity.CENTER);
+        name.setPadding(0, (int) (10 * dp), 0, 0);
+        box.addView(name);
         idle = box;
         root.addView(idle, new FrameLayout.LayoutParams(-1, -1));
         wifi = ((WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE))
@@ -93,14 +102,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             server = s;
             new Thread(() -> acceptLoop(s), "accept").start();
             NsdServiceInfo i = new NsdServiceInfo();
-            i.setServiceName("MacCast TV");
+            i.setServiceName(deviceName());
             i.setServiceType("_maccast._tcp");
             i.setPort(PORT);
             nsd = (NsdManager) getSystemService(NSD_SERVICE);
             reg = new NsdManager.RegistrationListener() {
                 public void onRegistrationFailed(NsdServiceInfo x, int e) { Log.w("MacCast", "nsd failed " + e); }
                 public void onUnregistrationFailed(NsdServiceInfo x, int e) { }
-                public void onServiceRegistered(NsdServiceInfo x) { }
+                public void onServiceRegistered(NsdServiceInfo x) {
+                    // May differ from what was asked: a second device with the same name gets a number.
+                    runOnUiThread(() -> name.setText(x.getServiceName()));
+                }
                 public void onServiceUnregistered(NsdServiceInfo x) { }
             };
             nsd.registerService(i, NsdManager.PROTOCOL_DNS_SD, reg);
@@ -117,6 +129,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         server = null;
         Session s = session;
         if (s != null) s.close();
+    }
+
+    /** The name the person gave this TV or projector in its settings, or else its model. The Mac shows it. */
+    private String deviceName() {
+        String n = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
+        if (n == null || n.trim().isEmpty()) n = Build.MODEL;
+        n = n.trim();
+        // Bonjour allows 63 bytes. Leave room for a number.
+        while (n.getBytes(StandardCharsets.UTF_8).length > 55) n = n.substring(0, n.offsetByCodePoints(n.length(), -1));
+        return n;
     }
 
     private void idle() {

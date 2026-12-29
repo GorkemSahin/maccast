@@ -45,6 +45,8 @@ They are in `.gitignore`.
 3. Copy `MacCast.app` to your Applications folder.
 4. Open MacCast on the TV and on the Mac, and press **Start**. macOS asks for Screen Recording and Local Network permission.
 
+With MacCast open on more than one TV or projector, choose one next to **Device** in the Mac window. The Mac remembers it. The names come from the settings of each TV. Install the same `MacCast.apk` on all of them.
+
 ## How it works
 
 | Step | How |

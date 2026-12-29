@@ -19,7 +19,9 @@ final class Model: ObservableObject {
     }
     @Published private(set) var testing = false
     private var again = false
-    private var tv: NWEndpoint?
+    @Published private(set) var devices: [Device] = []
+    /// Where the picture goes, or would go. Stays the same during a cast, even if the network forgets the device for a moment.
+    @Published private(set) var tv: Device?
     private var caster: Caster?
     private let browser = NWBrowser(for: .bonjour(type: "_maccast._tcp", domain: nil), using: .tcp)
 
@@ -27,14 +29,27 @@ final class Model: ObservableObject {
         var auto = autostart
         browser.browseResultsChangedHandler = { [weak self] r, _ in
             guard let self else { return }
-            self.tv = r.first?.endpoint
+            self.devices = Device.list(r)
+            if !self.active { self.tv = Device.pick(self.devices, saved: Device.saved) }
             if self.phase == .searching || self.phase == .ready { self.phase = self.tv == nil ? .searching : .ready }
-            if auto, self.phase == .ready { auto = false; self.press() }
+            guard auto, self.phase == .ready else { return }
+            auto = false
+            // Another device may answer first. Give the chosen one a moment.
+            let wait = Device.saved == nil || Device.saved == self.tv?.name ? 0 : 2.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { if self.phase == .ready { self.press() } }
         }
         browser.start(queue: .main)
     }
 
     var active: Bool { phase == .casting || phase == .connecting }
+
+    /// A change while casting moves the picture to the other device, which takes about a second.
+    func choose(_ d: Device) {
+        Device.saved = d.name
+        guard d != tv else { return }
+        tv = d
+        if phase == .casting { again = true; caster?.stop() }
+    }
 
     func press() {
         if active { caster?.stop(); return }
@@ -58,7 +73,7 @@ final class Model: ObservableObject {
         var q = quality
         if test { q.fps = 60 }   // the test compares 60 with 30
         let c = Caster(q, test: test, compare: test), log = SessionLog()
-        log.add("\(q.size.0)x\(q.size.1) at \(q.fps) fps, \(q.hevc ? "HEVC" : "H.264"), \(q.film ? "film" : "fast"), up to \(q.maxRate / 1_000_000) Mbps")
+        log.add("to \(tv.name), \(q.size.0)x\(q.size.1) at \(q.fps) fps, \(q.hevc ? "HEVC" : "H.264"), \(q.film ? "film" : "fast"), up to \(q.maxRate / 1_000_000) Mbps")
         c.onState = { [weak self] s in
             log.add("\(s)")
             DispatchQueue.main.async { self?.apply(s) }
@@ -71,7 +86,7 @@ final class Model: ObservableObject {
         testing = test
         note = nil
         phase = .connecting
-        c.start(tv, psk: psk)
+        c.start(tv.endpoint, psk: psk)
     }
 
     private func apply(_ s: CastState) {
@@ -81,6 +96,7 @@ final class Model: ObservableObject {
             case .needsNetwork: phase = .connecting; waitingForNetwork = true
             case .casting: phase = .casting
             case .ended(let why):
+                if !again || !why.isEmpty { tv = Device.pick(devices, saved: Device.saved) }
                 phase = tv == nil ? .searching : .ready
                 note = why.isEmpty ? nil : why
                 stats = nil
@@ -125,7 +141,7 @@ struct MainView: View {
     private var title: String {
         switch m.phase {
         case .searching: L("Looking for your TV", "TV aranıyor")
-        case .ready: L("Your TV is ready", "TV hazır")
+        case .ready: L("Ready", "Hazır")
         case .permission: L("Permission needed", "İzin gerekiyor")
         case .connecting: L("Connecting", "Bağlanıyor")
         case .casting: L("Casting", "Yansıtılıyor")
@@ -181,6 +197,7 @@ struct MainView: View {
                 Text(m.quality.film ? L("Best for watching. About half a second behind.", "İzlemek için en iyisi. Yaklaşık yarım saniye geriden gelir.")
                      : L("Best for using the Mac on the TV.", "Mac'i TV'den kullanmak için.")).font(.system(size: 11)).foregroundStyle(.secondary)
                 VStack(spacing: 8) {
+                    if let tv = m.tv { deviceRow(tv) }
                     row(L("Resolution", "Çözünürlük"), $m.quality.height, Quality.heights.map { ($0, "\($0)p") })
                     row(L("Frames per second", "Saniyedeki kare"), $m.quality.fps, Quality.rates.map { ($0, "\($0)") })
                 }.padding(.top, 10)
@@ -195,6 +212,21 @@ struct MainView: View {
             .padding(EdgeInsets(top: 22, leading: 24, bottom: 24, trailing: 24))
         }
         .frame(width: 340).background(Color(red: 0.09, green: 0.08, blue: 0.12)).ignoresSafeArea()
+    }
+
+    private func deviceRow(_ tv: Device) -> some View {
+        HStack {
+            Text(L("Device", "Cihaz")).font(.system(size: 13)).foregroundStyle(.secondary)
+            Spacer()
+            if m.devices.contains(where: { $0.name != tv.name }) {
+                let all = m.devices.contains { $0.name == tv.name } ? m.devices : [tv] + m.devices
+                Picker("", selection: Binding(get: { tv.name }, set: { n in all.first { $0.name == n }.map(m.choose) })) {
+                    ForEach(all, id: \.name) { Text($0.name).tag($0.name) }
+                }.labelsHidden().frame(maxWidth: 190, alignment: .trailing)
+            } else {
+                Text(tv.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+            }
+        }.frame(minHeight: 22)
     }
 
     private func row<T: Hashable>(_ label: String, _ value: Binding<T>, _ choices: [(T, String)]) -> some View {
